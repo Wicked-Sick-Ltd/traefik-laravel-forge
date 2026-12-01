@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/traefik/genconf/dynamic"
 	"github.com/traefik/genconf/dynamic/tls"
@@ -754,7 +756,7 @@ func createRouter(
 	if len(tags.EntryPoints) > 0 &&
 		!slices.Contains(tags.EntryPoints, httpEntryPoint) &&
 		!slices.Contains(tags.EntryPoints, httpsEntryPoint) {
-		pluginLog.Printf("Skipping HTTP redirect router for %q: entrypoints %v include neither %q nor %q",
+		pluginLog.Printf("Skipping HTTP redirect router for %q: entrypoints %q include neither %q nor %q",
 			routerName, tags.EntryPoints, httpEntryPoint, httpsEntryPoint)
 		return
 	}
@@ -836,6 +838,7 @@ func parseSiteTags(tags []string, defaults siteDefaults) siteTagConfig {
 		Port:         defaults.Port,
 		HTTPRedirect: defaults.HTTPRedirect,
 	}
+	rejectedEntryPoint := false
 
 	for _, tag := range tags {
 		key, value, ok := ParseTagConfig(tag)
@@ -865,9 +868,16 @@ func parseSiteTags(tags []string, defaults siteDefaults) siteTagConfig {
 			cfg.HTTPRedirect = value == "true"
 		case "entrypoints", "entry-points":
 			for _, ep := range strings.Split(value, ",") {
-				if ep = strings.TrimSpace(ep); ep != "" {
-					cfg.EntryPoints = append(cfg.EntryPoints, ep)
+				ep = strings.TrimSpace(ep)
+				if ep == "" {
+					continue
 				}
+				if !validEntryPointName(ep) {
+					pluginLog.Printf("Ignoring invalid entrypoint %q in traefik:%s (names must not contain whitespace or control characters)", ep, key)
+					rejectedEntryPoint = true
+					continue
+				}
+				cfg.EntryPoints = append(cfg.EntryPoints, ep)
 			}
 		case "aliases":
 			for _, a := range strings.Split(value, ",") {
@@ -886,7 +896,30 @@ func parseSiteTags(tags []string, defaults siteDefaults) siteTagConfig {
 		}
 	}
 
+	// With nothing left, the router would fall back to the default public
+	// entrypoints, which is wider than the tag asked for.
+	if rejectedEntryPoint && len(cfg.EntryPoints) == 0 && cfg.Enabled {
+		pluginLog.Printf("Disabling site: traefik:entrypoints named no valid entrypoint")
+		cfg.Enabled = false
+	}
+
 	return cfg
+}
+
+// validEntryPointName reports whether name can be put on a router and in a log
+// line. Tag values are set by any Forge member who can edit a site, and a
+// newline or other control character would split the log records that both
+// this plugin and Traefik write about the router.
+func validEntryPointName(name string) bool {
+	if name == "" || !utf8.ValidString(name) {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // ParseTagConfig parses a Forge tag for configuration directives.
