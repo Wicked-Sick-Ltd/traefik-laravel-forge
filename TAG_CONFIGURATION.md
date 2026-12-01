@@ -123,6 +123,10 @@ nor `websecure`. Use that to keep a site on an internal entry point only:
 traefik:entrypoints=internal
 ```
 
+An entry point name that contains whitespace or a control character (such as a
+newline) is ignored and logged. If that leaves the tag with no valid name, the
+site is disabled rather than falling back to the default entry points.
+
 ---
 
 ### `traefik:aliases`

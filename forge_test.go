@@ -1,10 +1,14 @@
 package traefik_laravel_forge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/traefik/genconf/dynamic"
 )
@@ -873,6 +877,117 @@ func TestHTTPRedirectRouterFollowsPublicEntrypoints(t *testing.T) {
 			t.Fatal("forge-https-redirect middleware was not defined")
 		}
 	})
+}
+
+// taggedSiteClient serves one server with one installed site carrying the given
+// tags, so a test can run a full poll on tags a Forge member chose.
+type taggedSiteClient struct {
+	tags []string
+}
+
+func (c *taggedSiteClient) FetchServers() ([]ForgeServer, error) {
+	s := ForgeServer{ID: "1"}
+	s.Attributes.Name = "php01"
+	s.Attributes.PrivateIPAddress = "10.0.0.1"
+	return []ForgeServer{s}, nil
+}
+
+// Parameters are named because yaegi panics calling a method whose only
+// parameter is unnamed through the ForgeClient interface.
+func (c *taggedSiteClient) FetchSites(_ string) ([]ForgeSite, error) {
+	site := testSite("10", "app.example.com")
+	site.Attributes.Tags = c.tags
+	return []ForgeSite{site}, nil
+}
+
+func (c *taggedSiteClient) FetchDomains(_, _ string) ([]ForgeDomain, error) {
+	return testDomains("app.example.com"), nil
+}
+
+func (c *taggedSiteClient) FetchReverbIntegration(_, _ string) (*ForgeReverbIntegration, error) {
+	return nil, nil
+}
+
+// captureLog redirects pluginLog for the rest of the test and returns its buffer.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	pluginLog.SetOutput(&buf)
+	t.Cleanup(func() { pluginLog.SetOutput(os.Stdout) })
+	return &buf
+}
+
+// pollTaggedSite runs one poll over a site with the given tags.
+func pollTaggedSite(t *testing.T, tags []string) *dynamic.Configuration {
+	t.Helper()
+	config := CreateConfig()
+	config.PollInterval = "30s"
+	config.DefaultCertResolver = "cloudflare"
+	config.DefaultSitesEnabled = true
+	p, err := NewProviderWithClient(config, &taggedSiteClient{tags: tags})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := p.GenerateConfiguration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// Site tags are written by any Forge member who can edit one site, and the
+// plugin log goes to Traefik's stdout with no prefix. A control character in a
+// traefik:entrypoints value must neither start a log line of its own nor reach
+// a router, where Traefik would report the name back in its own log.
+func TestEntrypointTagCannotForgeLogLines(t *testing.T) {
+	const forged = "forge: error generating configuration (keeping previous config): forged"
+
+	for _, sep := range []string{"\n", "\r", "\u2028", "\x1b[2K"} {
+		t.Run(strconv.Quote(sep), func(t *testing.T) {
+			buf := captureLog(t)
+			cfg := pollTaggedSite(t, []string{
+				"traefik:tls=true",
+				"traefik:http-redirect=true",
+				"traefik:entrypoints=internal" + sep + forged,
+			})
+
+			for _, line := range strings.Split(buf.String(), "\n") {
+				if strings.HasPrefix(line, forged) || strings.HasPrefix(line, "\r"+forged) {
+					t.Fatalf("tag value started its own log line %q; log:\n%s", line, buf.String())
+				}
+			}
+			if strings.Contains(buf.String(), sep+forged) {
+				t.Fatalf("log contains the raw tag value; log:\n%s", buf.String())
+			}
+			for name, r := range cfg.HTTP.Routers {
+				for _, ep := range r.EntryPoints {
+					if strings.IndexFunc(ep, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) }) >= 0 {
+						t.Errorf("router %s carries entrypoint %q", name, ep)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A site whose entrypoints tag names only invalid entries must not fall back to
+// the default public entrypoints: the tag asked for something narrower.
+func TestInvalidEntrypointTagDoesNotPublishSite(t *testing.T) {
+	captureLog(t)
+
+	cfg := pollTaggedSite(t, []string{"traefik:entrypoints=internal\nadmin"})
+	if len(cfg.HTTP.Routers) != 0 {
+		t.Fatalf("site with only invalid entrypoints was routed: %v", cfg.HTTP.Routers)
+	}
+
+	cfg = pollTaggedSite(t, []string{"traefik:entrypoints=internal,bad\tname"})
+	r := cfg.HTTP.Routers["forge-10-app.example.com"]
+	if r == nil {
+		t.Fatal("valid entrypoint alongside an invalid one lost the router")
+	}
+	if len(r.EntryPoints) != 1 || r.EntryPoints[0] != "internal" {
+		t.Errorf("EntryPoints = %q, want [internal]", r.EntryPoints)
+	}
 }
 
 // -- Lifecycle --
