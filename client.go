@@ -265,7 +265,7 @@ func (c *forgeHTTPClient) dumpRaw() ([]byte, error) {
 	for _, server := range servers {
 		sites, raw, err := c.fetchSitesRaw(server.ID)
 		if err != nil {
-			return nil, fmt.Errorf("sites for server %s: %w", server.Attributes.Name, err)
+			return nil, fmt.Errorf("sites for server %q: %w", server.Attributes.Name, err)
 		}
 
 		dump := siteDump{
