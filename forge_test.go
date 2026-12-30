@@ -1456,3 +1456,89 @@ func TestWWWVariantDoesNotTakeAnotherSitesWWWRecord(t *testing.T) {
 		t.Fatalf("apex router still publishes the www host: %s", apexRouter.Rule)
 	}
 }
+
+// A traefik:aliases tag is the weakest claim. A peer cannot take a site-name
+// fallback's hostname with one, whether the alias site's id is lower or higher.
+func TestLowerIDAliasDoesNotTakeSiteNameFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		aliasID string
+		fallID  string
+	}{
+		{name: "lower id alias", aliasID: "1", fallID: "2"},
+		{name: "higher id alias", aliasID: "9", fallID: "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := appServer()
+			alias := namedSite(tc.aliasID, "other.example.com", []string{"traefik:aliases=shop.example.com"})
+			fallback := namedSite(tc.fallID, "shop.example.com", nil)
+			domains := map[string][]ForgeDomain{}
+			domains[tc.aliasID] = append(domains[tc.aliasID], enabledDomain("other.example.com"))
+			p := routingProvider(t, newCatalog(server, []ForgeSite{alias, fallback}, domains, nil))
+			p.defaultCertResolver = testResolver
+			p.httpRedirect = true
+			cfg, err := p.GenerateConfiguration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.HTTP.Routers["forge-"+tc.fallID+"-shop.example.com"] == nil {
+				t.Fatal("site-name fallback lost its hostname to an alias")
+			}
+			if cfg.HTTP.Routers["forge-"+tc.fallID+"-shop.example.com-http"] == nil {
+				t.Fatal("site-name fallback lost its HTTP redirect to an alias")
+			}
+			if cfg.HTTP.Routers["forge-"+tc.aliasID+"-shop.example.com"] != nil || cfg.HTTP.Routers["forge-"+tc.aliasID+"-shop.example.com-http"] != nil {
+				t.Fatal("alias router published a hostname held by another site's site-name fallback")
+			}
+			if cfg.HTTP.Routers["forge-"+tc.aliasID+"-other.example.com"] == nil {
+				t.Fatal("alias site lost its own domain record")
+			}
+		})
+	}
+}
+
+// Ties inside one tier stay with the lowest numeric site id, including when
+// the higher id is listed first. Site 2 beats site 10.
+func TestHostClaimTiesStayWithLowestSiteID(t *testing.T) {
+	t.Run("fallback", func(t *testing.T) {
+		server := appServer()
+		higher := namedSite("10", "shop.example.com", nil)
+		lower := namedSite("2", "shop.example.com", nil)
+		p := routingProvider(t, newCatalog(server, []ForgeSite{higher, lower}, nil, nil))
+		p.defaultCertResolver = testResolver
+		cfg, err := p.GenerateConfiguration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.HTTP.Routers["forge-2-shop.example.com"] == nil {
+			t.Fatal("numeric id 2 lost the fallback hostname to id 10")
+		}
+		if cfg.HTTP.Routers["forge-10-shop.example.com"] != nil {
+			t.Fatal("id 10 kept a fallback hostname that id 2 also published")
+		}
+	})
+
+	t.Run("alias", func(t *testing.T) {
+		server := appServer()
+		higher := namedSite("10", "ten.example.com", []string{"traefik:aliases=shop.example.com"})
+		lower := namedSite("2", "two.example.com", []string{"traefik:aliases=shop.example.com"})
+		domains := map[string][]ForgeDomain{}
+		domains["10"] = append(domains["10"], enabledDomain("ten.example.com"))
+		domains["2"] = append(domains["2"], enabledDomain("two.example.com"))
+		p := routingProvider(t, newCatalog(server, []ForgeSite{higher, lower}, domains, nil))
+		p.defaultCertResolver = testResolver
+		cfg, err := p.GenerateConfiguration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.HTTP.Routers["forge-2-shop.example.com"] == nil {
+			t.Fatal("numeric id 2 lost the alias hostname to id 10")
+		}
+		if cfg.HTTP.Routers["forge-10-shop.example.com"] != nil {
+			t.Fatal("id 10 kept an alias hostname that id 2 also published")
+		}
+		if cfg.HTTP.Routers["forge-10-ten.example.com"] == nil || cfg.HTTP.Routers["forge-2-two.example.com"] == nil {
+			t.Fatal("uncontested names were dropped with the tied alias")
+		}
+	})
+}

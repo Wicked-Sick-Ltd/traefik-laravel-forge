@@ -33,6 +33,18 @@ const (
 	defaultRedirectMiddleware = "forge-https-redirect"
 )
 
+// claimKind is how strongly one router holds a hostname.
+// A real domain or Reverb record beats a site-name fallback, and a
+// site-name fallback beats a traefik:aliases entry. An alias never
+// displaces a fallback or a record, whatever the site id.
+type claimKind int
+
+const (
+	claimAlias claimKind = iota
+	claimFallback
+	claimRecord
+)
+
 // ServerMapping maps a Forge server to an upstream backend.
 type ServerMapping struct {
 	ForgeServerName string `json:"forgeServerName,omitempty"`
@@ -169,10 +181,12 @@ type Provider struct {
 	lookups  map[string]siteLookup
 	pollGen  uint64
 
-	// recordRouters names routers built from a Forge domain or Reverb record
-	// during this poll. Alias routers are absent, so a tag cannot outrank the
-	// site that holds the hostname.
-	recordRouters map[string]map[string]struct{}
+	// hostClaims records hostnames a router holds above alias rank during
+	// this poll. A real domain or Reverb record outranks a site-name
+	// fallback, and a fallback outranks a traefik:aliases entry. An alias
+	// cannot take a fallback or a record, whatever the site id. Hosts
+	// absent from the map stay at alias rank.
+	hostClaims map[string]map[string]claimKind
 
 	mu     sync.Mutex
 	cancel func()
@@ -390,13 +404,13 @@ func (p *Provider) generateConfiguration() (*dynamic.Configuration, error) {
 	pluginLog.Printf("Fetched %d servers from Forge", len(servers))
 
 	p.beginPoll()
-	p.recordRouters = map[string]map[string]struct{}{}
+	p.hostClaims = map[string]map[string]claimKind{}
 	for _, server := range servers {
 		if err := p.processServer(server, configuration, redirectMiddlewareName); err != nil {
 			return nil, err
 		}
 	}
-	dropContestedHosts(configuration, p.recordRouters)
+	dropContestedHosts(configuration, p.hostClaims)
 	p.pruneLookups()
 
 	return configuration, nil
@@ -614,12 +628,16 @@ func (p *Provider) processSite(
 	serviceName := fmt.Sprintf("forge-%s-%s-service", site.Attributes.Name, site.ID)
 	siteBackendURL := fmt.Sprintf("http://%s:%d", upstreamHost, tags.Port)
 
-	// One router per Forge domain record.
+	// One router per Forge domain. A synthesized site name is a fallback:
+	// a real record beats it, and it beats a traefik:aliases entry whatever
+	// the other site's id is.
 	routersCreated := 0
+	claim := claimRecord
+	if !hadMainRecords {
+		claim = claimFallback
+	}
 	for _, d := range mainDomains {
-		// The synthesized site-name domain is not a Forge record: it must not
-		// outrank a real record another site holds for that hostname.
-		if p.createDomainRouter(site.ID, d, serviceName, tags, configuration, redirectMiddlewareName, hadMainRecords) {
+		if p.createDomainRouter(site.ID, d, serviceName, tags, configuration, redirectMiddlewareName, claim) {
 			routersCreated++
 		}
 	}
@@ -654,7 +672,7 @@ func (p *Provider) processSite(
 	noRedirectTags.HTTPRedirect = false
 	reverbRouters := 0
 	for _, rd := range reverbDomains {
-		if p.createDomainRouter(site.ID, rd, reverbServiceName, noRedirectTags, configuration, redirectMiddlewareName, true) {
+		if p.createDomainRouter(site.ID, rd, reverbServiceName, noRedirectTags, configuration, redirectMiddlewareName, claimRecord) {
 			reverbRouters++
 			pluginLog.Printf("Created Reverb router for site %q domain=%q -> %q (via Nginx)",
 				site.Attributes.Name, rd.Attributes.Name, reverbBackendURL)
@@ -705,9 +723,10 @@ func withoutForgeDefaultDomains(domains []ForgeDomain) []ForgeDomain {
 
 // createDomainRouter creates a Traefik router for a single Forge domain record,
 // incorporating any www redirect and wildcard subdomain variants. Returns true if
-// a router was created (false if the domain was filtered out). record is true
-// when domain is a real Forge domain or Reverb record; only that record's own
-// hostname is noted as a record claim, not a synthesized www. variant.
+// a router was created (false if the domain was filtered out). kind is
+// claimRecord for a real domain or Reverb record, and claimFallback for the
+// synthesized site name. Only that name is noted at that rank, not a
+// synthesized www. variant.
 func (p *Provider) createDomainRouter(
 	siteID string,
 	domain ForgeDomain,
@@ -715,7 +734,7 @@ func (p *Provider) createDomainRouter(
 	tags siteTagConfig,
 	configuration *dynamic.Configuration,
 	redirectMiddlewareName string,
-	record bool,
+	kind claimKind,
 ) bool {
 	name := domain.Attributes.Name
 
@@ -733,9 +752,7 @@ func (p *Provider) createDomainRouter(
 		routerName := fmt.Sprintf("forge-%s-%s", siteID, name)
 		createRouter(routerName, fmt.Sprintf("Host(`%s`)", name), serviceName, noTLSTags,
 			false, "", domainPriority(name), configuration, redirectMiddlewareName)
-		if record {
-			p.noteRecordRouter(routerName, name)
-		}
+		p.noteClaim(routerName, name, kind)
 		return true
 	}
 
@@ -753,21 +770,27 @@ func (p *Provider) createDomainRouter(
 	routerName := fmt.Sprintf("forge-%s-%s", siteID, name)
 	createRouter(routerName, buildHostRule(hosts, wildcardHosts), serviceName, tags,
 		tags.EnableTLS, tags.CertResolver, domainPriority(name), configuration, redirectMiddlewareName)
-	if record {
-		p.noteRecordRouter(routerName, name)
-	}
+	p.noteClaim(routerName, name, kind)
 	return true
 }
 
-// noteRecordRouter records that router publishes host from a Forge record.
-func (p *Provider) noteRecordRouter(router, host string) {
-	if p.recordRouters == nil {
-		p.recordRouters = map[string]map[string]struct{}{}
+// noteClaim records that router holds host at kind, when kind outranks an alias.
+// A stronger note wins if the same router and host are noted twice.
+func (p *Provider) noteClaim(router, host string, kind claimKind) {
+	if kind <= claimAlias {
+		return
 	}
-	if p.recordRouters[router] == nil {
-		p.recordRouters[router] = map[string]struct{}{}
+	if p.hostClaims == nil {
+		p.hostClaims = map[string]map[string]claimKind{}
 	}
-	p.recordRouters[router][claimHost(host)] = struct{}{}
+	if p.hostClaims[router] == nil {
+		p.hostClaims[router] = map[string]claimKind{}
+	}
+	h := claimHost(host)
+	if cur, ok := p.hostClaims[router][h]; ok && cur >= kind {
+		return
+	}
+	p.hostClaims[router][h] = kind
 }
 
 // createRouter writes a router (and optional HTTP redirect router) into configuration.
@@ -1095,25 +1118,27 @@ func domainPriority(domain string) int {
 }
 
 // hostClaim is one site's exact Host() on one router.
-// record is true when that router came from a Forge domain or Reverb record.
 type hostClaim struct {
 	siteID string
 	router string
 	eps    []string
-	record bool
+	kind   claimKind
 }
 
-// dropContestedHosts gives a hostname to the site that holds its domain or
-// Reverb record. A traefik:aliases router cannot remove that site's router or
-// its HTTP redirect. Two record holders are not split across entry points: the
-// lowest numeric site id that publishes TLS keeps every entry point it already
-// has, and the others lose the host. Alias-only overlaps, with no record, stay
-// per entry point. A site's own second router is not a contest. Only a rule
-// part that is exactly Host(`name`) counts. Hostnames are compared
-// case-insensitively, with one trailing dot removed.
-// records maps a router name to the hostnames it holds a Forge record for; any
-// other host on that router (a www. variant, an alias) is not a record claim.
-func dropContestedHosts(configuration *dynamic.Configuration, records map[string]map[string]struct{}) {
+// dropContestedHosts gives a hostname to the strongest claim on it.
+// A real domain or Reverb record beats a site-name fallback, and a
+// site-name fallback beats a traefik:aliases entry. An alias never takes
+// a fallback or a record, whatever the site id. Two record holders are not
+// split across entry points: the lowest numeric site id that publishes TLS
+// keeps every entry point it already has, and the others lose the host.
+// Ties within the fallback tier, and alias-only overlaps, stay per entry
+// point so the lowest numeric site id wins each one. A site's own second
+// router is not a contest. Only a rule part that is exactly Host(`name`)
+// counts. Hostnames are compared case-insensitively, with one trailing dot
+// removed.
+// noted maps a router name to the hostnames it holds above alias rank. A
+// www. variant or an alias is absent and stays at claimAlias.
+func dropContestedHosts(configuration *dynamic.Configuration, noted map[string]map[string]claimKind) {
 	if configuration == nil || configuration.HTTP == nil {
 		return
 	}
@@ -1136,12 +1161,12 @@ func dropContestedHosts(configuration *dynamic.Configuration, records map[string
 				siteID: siteID,
 				router: name,
 				eps:    eps,
-				record: isRecordHost(records, name, host),
+				kind:   notedKind(noted, name, host),
 			})
 		}
 	}
 	// drop[router] is the set of hosts to remove from that router.
-	// split is the alias-only contests still settled per entry point.
+	// split is the contests still settled per entry point within one tier.
 	drop := map[string]map[string]bool{}
 	split := map[string][]hostClaim{}
 	for host, list := range claims {
@@ -1164,22 +1189,53 @@ func dropContestedHosts(configuration *dynamic.Configuration, records map[string
 				host, strings.Join(uniqueStrings(kept), ", "), strings.Join(uniqueStrings(lost), ", "))
 			continue
 		}
+		// No record. A site-name fallback outranks every alias, so aliases
+		// are not part of the entry-point contest. Ties inside the winning
+		// tier stay per entry point.
+		tier := claimAlias
+		for _, c := range list {
+			if c.kind == claimFallback {
+				tier = claimFallback
+				break
+			}
+		}
+		ranked := make([]hostClaim, 0, len(list))
+		var weaker []hostClaim
+		owns := map[string]bool{}
+		for _, c := range list {
+			if c.kind == tier {
+				ranked = append(ranked, c)
+				owns[c.siteID] = true
+				continue
+			}
+			if c.kind < tier {
+				weaker = append(weaker, c)
+			}
+		}
 		// A site that still won another entry point is not a loser, but it must
 		// lose the entry points it did not win. Trim those even when nobody
 		// lost the hostname outright.
-		losers := losingSites(list)
-		split[host] = list
-		if len(losers) == 0 {
-			continue
-		}
+		losers := losingSites(ranked)
+		split[host] = ranked
 		var kept, lost []string
-		for _, c := range list {
+		for _, c := range ranked {
 			if losers[c.siteID] {
 				lost = append(lost, c.siteID)
 				markHostDrop(drop, c.router, host)
 				continue
 			}
 			kept = append(kept, c.siteID)
+		}
+		for _, c := range weaker {
+			// A site's own alias of a name it already holds is not a contest.
+			// Every other alias loses the hostname outright.
+			if losers[c.siteID] || !owns[c.siteID] {
+				lost = append(lost, c.siteID)
+				markHostDrop(drop, c.router, host)
+			}
+		}
+		if len(lost) == 0 {
+			continue
 		}
 		sort.Strings(lost)
 		sort.Strings(kept)
@@ -1214,9 +1270,12 @@ func dropContestedHosts(configuration *dynamic.Configuration, records map[string
 	trimLostEntryPoints(configuration, split)
 }
 
-func isRecordHost(records map[string]map[string]struct{}, router, host string) bool {
-	_, ok := records[router][claimHost(host)]
-	return ok
+func notedKind(noted map[string]map[string]claimKind, router, host string) claimKind {
+	kind, ok := noted[router][claimHost(host)]
+	if !ok {
+		return claimAlias
+	}
+	return kind
 }
 
 func markHostDrop(drop map[string]map[string]bool, router, host string) {
@@ -1229,12 +1288,13 @@ func markHostDrop(drop map[string]map[string]bool, router, host string) {
 // preferredRecordOwner is the site that holds the domain or Reverb record.
 // The lowest numeric id that publishes TLS wins, so web and websecure stay on
 // one upstream and the HTTP redirect stays with that TLS router. With no TLS
-// record, the lowest numeric id wins. ok is false when no claim is a record.
+// record, the lowest numeric id wins. A fallback or an alias is not a record.
+// ok is false when no claim is a record.
 func preferredRecordOwner(list []hostClaim) (string, bool) {
 	var tlsOwner, anyOwner string
 	hasTLS, hasAny := false, false
 	for _, c := range list {
-		if !c.record {
+		if c.kind != claimRecord {
 			continue
 		}
 		if !hasAny || siteIDLess(c.siteID, anyOwner) {
