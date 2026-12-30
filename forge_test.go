@@ -14,6 +14,7 @@ const (
 	testAPIToken     = "test-token"
 	testOrganization = "test-org"
 	testResolver     = "cloudflare"
+	wwwRedirectToWWW = "to-www"
 )
 
 // -- Config / lifecycle tests (yaegi-compatible, no testify) --
@@ -1033,7 +1034,7 @@ func TestContestedHostStaysWithLowestSiteID(t *testing.T) {
 func TestSameSiteWWWAliasIsNotAContest(t *testing.T) {
 	server := appServer()
 	domain := enabledDomain("example.com")
-	domain.Attributes.WWWRedirectType = "to-www"
+	domain.Attributes.WWWRedirectType = wwwRedirectToWWW
 	site := namedSite("site1", "example.com", []string{"traefik:aliases=www.example.com"})
 	domains := map[string][]ForgeDomain{}
 	domains["site1"] = append(domains["site1"], domain)
@@ -1328,7 +1329,7 @@ func TestOneContestedHostDoesNotDropOtherRedirects(t *testing.T) {
 	apex := namedSite("2", "example.com", nil)
 	alias := namedSite("1", "other.example.com", []string{"traefik:tls=false", "traefik:aliases=www.example.com"})
 	apexDomain := enabledDomain("example.com")
-	apexDomain.Attributes.WWWRedirectType = "to-www"
+	apexDomain.Attributes.WWWRedirectType = wwwRedirectToWWW
 	domains := map[string][]ForgeDomain{}
 	domains["2"] = append(domains["2"], apexDomain)
 	domains["1"] = append(domains["1"], enabledDomain("other.example.com"))
@@ -1434,7 +1435,7 @@ func TestSiteNameFallbackDoesNotTakeDomainRecord(t *testing.T) {
 func TestWWWVariantDoesNotTakeAnotherSitesWWWRecord(t *testing.T) {
 	server := appServer()
 	apex := enabledDomain("example.com")
-	apex.Attributes.WWWRedirectType = "to-www"
+	apex.Attributes.WWWRedirectType = wwwRedirectToWWW
 	domains := map[string][]ForgeDomain{}
 	domains["1"] = append(domains["1"], apex)
 	domains["2"] = append(domains["2"], enabledDomain("www.example.com"))
