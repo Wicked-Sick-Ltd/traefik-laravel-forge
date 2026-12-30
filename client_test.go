@@ -205,7 +205,7 @@ func TestFetchDomainsUsesDomainsEndpoint(t *testing.T) {
 	if !domains[0].Attributes.AllowWildcardSubdomains {
 		t.Error("allow_wildcard_subdomains did not decode")
 	}
-	if domains[0].Attributes.WWWRedirectType != "to-www" {
+	if domains[0].Attributes.WWWRedirectType != wwwRedirectToWWW {
 		t.Errorf("www_redirect_type = %q, want to-www", domains[0].Attributes.WWWRedirectType)
 	}
 	// ws.bounceiq.net is type "alias" yet is the Reverb endpoint — domain type
